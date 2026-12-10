@@ -99,6 +99,47 @@ def test_live_questions_split_across_chunks_are_auto_answered(qapp, tmp_path):
         services.shutdown()
 
 
+def test_live_question_buried_in_punctuation_free_chunks_is_auto_answered(
+    qapp, tmp_path
+):
+    services = _services(tmp_path)
+    window = MainWindow(services)
+    page = window.copilot_page
+    answered = []
+    try:
+        page._ensure_session()  # noqa: SLF001 - exercise the live path
+        page._auto_answer = answered.append  # noqa: SLF001 - capture analyses
+
+        page._store_live_segment(  # noqa: SLF001
+            TranscriptSegment(text="merci beaucoup thank you", start=0.0, end=0.8)
+        )
+        page._store_live_segment(  # noqa: SLF001
+            TranscriptSegment(text="This is what I did", start=0.9, end=1.2)
+        )
+        assert answered == []
+
+        page._store_live_segment(  # noqa: SLF001
+            TranscriptSegment(
+                text="comment tu réaliser et de spark", start=1.3, end=2.0
+            )
+        )
+        QTest.qWait(1300)
+        assert [item.text for item in answered] == [
+            "Comment tu réaliser et de spark"
+        ]
+
+        page._store_live_segment(  # noqa: SLF001
+            TranscriptSegment(
+                text="Bonjour Émile, présentez-vous.", start=2.1, end=2.8
+            )
+        )
+        QTest.qWait(1300)
+        assert len(answered) == 2
+    finally:
+        window.close()
+        services.shutdown()
+
+
 def test_question_answer_waits_for_untranscribed_batch_audio(qapp, tmp_path):
     services = _services(tmp_path)
     window = MainWindow(services)

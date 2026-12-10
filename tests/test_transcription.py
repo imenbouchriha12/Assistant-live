@@ -304,6 +304,10 @@ def test_assembler_flushes_interim_and_done_fallback():
         "Pouvez-vous décrire un projet difficile?",
         "Parlez-moi de votre expérience.",
         "Qu'est-ce que vous avez appris ?",
+        "Bonjour Émile, présentez-vous.",
+        "Présenter le projet Idusperc",
+        "Tu peux me présenter le projet Idusperc.",
+        "Explique-moi comment fonctionne votre PFE.",
         "حدثني عن نفسك",
         "ما هي نقاط قوتك؟",
         "اشرح لي مشروعاً قمت به.",
@@ -364,6 +368,15 @@ def test_rejects_statements(text):
 def test_detect_question_returns_last_question_in_sentence_list():
     text = "I joined in 2019. How do you measure impact? We use OKRs."
     assert detect_question(text) == "How do you measure impact?"
+
+
+def test_detect_question_recovers_question_in_punctuation_free_run_on():
+    text = "merci beaucoup thank you thank you comment tu réaliser et de spark"
+    assert detect_question(text) == "comment tu realiser et de spark"
+
+
+def test_detect_question_ignores_reported_questions_in_statements():
+    assert detect_question("I know what you did there") is None
 
 
 def test_question_gate_dedupes_repeats_and_prefixes():

@@ -22,7 +22,11 @@ from ai.grok_service import GrokService
 from models.entities import KnowledgeEntry, Message, RetrievedChunk
 from services.knowledge_service import KnowledgeService
 from services.qa_memory_service import InterviewMemoryService, QAMatch
-from transcription.question_detector import is_complete_question, normalize
+from transcription.question_detector import (
+    is_complete_question,
+    normalize,
+    question_tail,
+)
 from transcription.segmenting import clean_text, split_sentences
 
 if TYPE_CHECKING:
@@ -776,11 +780,14 @@ class QuestionEngine:
         *,
         partial: bool = False,
         now: float | None = None,
+        allow_tail: bool = False,
     ) -> QuestionAnalysis | None:
         """Return the last complete question in ``text`` (None if absent).
 
         ``partial=True`` is stricter: the text must end with a question mark so
-        a half-transcribed sentence cannot trigger an answer.
+        a half-transcribed sentence cannot trigger an answer. ``allow_tail``
+        recovers a question buried in a punctuation-free run-on window built
+        from several live STT chunks.
         """
         raw = clean_text(text)
         if not raw:
@@ -820,6 +827,17 @@ class QuestionEngine:
                 keywords=tuple(sorted(_tokens(question))),
                 confidence=confidence,
             )
+        if allow_tail and not partial:
+            tail = question_tail(raw)
+            if tail:
+                question = tail[0].upper() + tail[1:]
+                return QuestionAnalysis(
+                    text=question,
+                    normalized=_dedupe_key(question),
+                    topic=classify_topic(question),
+                    keywords=tuple(sorted(_tokens(question))),
+                    confidence=0.72,
+                )
         return None
 
     def analyze_partial(
@@ -888,6 +906,10 @@ class QuestionEngine:
         self._previous = analysis
         self._previous_at = now
         return True
+
+    @property
+    def cooldown(self) -> float:
+        return self._cooldown
 
     def reset_session(self) -> None:
         """Forget follow-up context and dedupe history (keeps the answer cache)."""

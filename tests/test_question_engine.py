@@ -220,6 +220,23 @@ def test_analyze_extracts_last_complete_question():
     assert analysis.confidence >= 0.9
 
 
+def test_analyze_recovers_question_buried_in_a_punctuation_free_run_on():
+    engine, _ai = make_engine()
+    text = "merci beaucoup thank you thank you comment tu réaliser et de spark"
+
+    assert engine.analyze(text) is None
+
+    analysis = engine.analyze(text, allow_tail=True)
+    assert analysis is not None
+    assert analysis.text == "Comment tu realiser et de spark"
+    assert analysis.topic == "general"
+
+
+def test_analyze_keeps_statement_after_know_off_the_question_tail():
+    engine, _ai = make_engine()
+    assert engine.analyze("I know what you did there", allow_tail=True) is None
+
+
 def test_analyze_partial_requires_question_mark():
     engine, _ai = make_engine()
     assert engine.analyze_partial("Can you tell me about your expe", now=1.0) is None

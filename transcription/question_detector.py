@@ -22,6 +22,9 @@ _LEAD_FILLERS = {
     "um", "uh", "hmm",
     "bon", "alors", "donc", "ben", "euh", "voila", "maintenant", "ecoutez",
     "et", "puis", "ensuite", "apres",
+    # Greetings and courtesies often precede the actual request
+    # ("Bonjour Émile, présentez-vous.").
+    "bonjour", "bonsoir", "salut", "merci", "hello", "hi", "hey",
     "طيب", "حسنا", "إذا", "اذاً", "يعني", "الآن", "الان", "ثم",
 }
 
@@ -47,9 +50,11 @@ _FR_INTERROGATIVE = {
 }
 _FR_PROMPT_OPENERS = {
     "racontez", "raconte", "parlez", "parle", "presentez", "presente",
-    "decrivez", "decris", "decrire", "expliquez", "explique", "donnez",
-    "donne", "citez", "cite", "resumez", "resume", "comparez", "imaginez",
-    "expliquer", "developpez", "developper",
+    "presenter", "decrivez", "decris", "decrire", "expliquez", "explique",
+    "donnez", "donne", "citez", "cite", "resumez", "resume", "comparez",
+    "imaginez", "expliquer", "developpez", "developper", "parler",
+    "raconter", "donner", "detaille", "detailler", "dire", "decrire",
+    "resumer", "comparer", "citer",
 }
 _AR_INTERROGATIVE = {
     "هل", "ما", "ماذا", "لماذا", "كيف", "متى", "أين", "اين", "من", "كم",
@@ -129,6 +134,25 @@ _AR_PROMPT_PHRASES = (
     ("اشرح", "لي"),
 )
 
+# Batch STT chunks are joined without punctuation, so a question can sit in
+# the middle of one long "sentence". These strong openers mark where the
+# interviewer's question actually starts.
+_RUNON_TRIGGERS = frozenset(
+    {
+        "comment", "pourquoi", "combien", "quand", "quel", "quelle", "quels",
+        "quelles", "qui", "quoi",
+        "what", "why", "how", "when", "where", "who", "whom", "which",
+        "لماذا", "كيف", "متى", "أين", "اين", "كم", "ماذا", "هل", "أي", "اي",
+    }
+)
+# "je sais comment faire" is a statement, not a question for the copilot.
+_RUNON_BLOCKERS = frozenset(
+    {"sais", "sait", "savez", "savons", "savoir", "know", "knows", "knew"}
+)
+# Number of leading words tolerated before a French prompt phrase
+# (greetings, interviewer name, "écoutez Emile, ...").
+_LEADING_TOKENS = 2
+
 
 def _strip_accents(text: str) -> str:
     decomposed = unicodedata.normalize("NFKD", text)
@@ -163,6 +187,12 @@ def _starts_with(tokens: list[str], phrase: tuple[str, ...]) -> bool:
     return tuple(tokens[: len(phrase)]) == phrase
 
 
+def _starts_with_leading(tokens: list[str], phrase: tuple[str, ...]) -> bool:
+    """Allow a short lead-in before the phrase ("Bonjour Émile, présentez-vous")."""
+    limit = min(len(tokens), _LEADING_TOKENS + 1)
+    return any(tuple(tokens[start : start + len(phrase)]) == phrase for start in range(limit))
+
+
 def _is_interrogative(tokens: list[str], has_qmark: bool) -> bool:
     if not tokens:
         return False
@@ -171,7 +201,7 @@ def _is_interrogative(tokens: list[str], has_qmark: bool) -> bool:
         return True
     if any(_starts_with(tokens, phrase) for phrase in _EN_PROMPT_PHRASES):
         return True
-    if any(_starts_with(tokens, phrase) for phrase in _FR_PROMPT_PHRASES):
+    if any(_starts_with_leading(tokens, phrase) for phrase in _FR_PROMPT_PHRASES):
         return True
     if any(_starts_with(tokens, phrase) for phrase in _AR_PROMPT_PHRASES):
         return True
@@ -198,6 +228,28 @@ def is_complete_question(text: str) -> bool:
     return has_qmark
 
 
+def question_tail(text: str) -> str | None:
+    """Recover a question buried in a punctuation-free run-on transcript.
+
+    Live batch chunks are concatenated without sentence breaks, so the last
+    sentence can start with earlier chatter ("merci. merci. comment tu
+    réalises le projet"). Walk back from the last interrogative opener and
+    return the tail that reads as a complete question.
+    """
+    tokens = _tokens(normalize(text))
+    if len(tokens) < 3:
+        return None
+    for index in range(len(tokens) - 3, -1, -1):
+        if tokens[index] not in _RUNON_TRIGGERS:
+            continue
+        if index and tokens[index - 1] in _RUNON_BLOCKERS:
+            continue
+        tail = " ".join(tokens[index:])
+        if is_complete_question(tail):
+            return tail
+    return None
+
+
 def detect_question(text: str) -> str | None:
     """Return the last complete question inside ``text``, if any."""
     cleaned = clean_text(text)
@@ -207,7 +259,7 @@ def detect_question(text: str) -> str | None:
     for sentence in reversed(sentences):
         if is_complete_question(sentence):
             return sentence
-    return None
+    return question_tail(cleaned)
 
 
 class QuestionGate:

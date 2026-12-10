@@ -86,6 +86,9 @@ class CopilotPage(BasePage):
         self._auto_scan: list[str] = []
         self._auto_handle = None
         self._auto_pending: QuestionAnalysis | None = None
+        self._pending_analysis: QuestionAnalysis | None = None
+        self._last_auto_key = ""
+        self._last_auto_at = 0.0
         self._auto_user_pending = False
         self._auto_stream_used = False
         self._compact_question = ""
@@ -317,6 +320,9 @@ class CopilotPage(BasePage):
         self._live_partial_text = ""
         self._live_tail.clear()
         self._auto_scan.clear()
+        self._pending_analysis = None
+        self._last_auto_key = ""
+        self._last_auto_at = 0.0
         self._session = None
         self._last_transcript_text = ""
         self.services.question_engine.reset_session()
@@ -560,6 +566,9 @@ class CopilotPage(BasePage):
         self._live_partial_text = ""
         self._live_tail.clear()
         self._auto_scan.clear()
+        self._pending_analysis = None
+        self._last_auto_key = ""
+        self._last_auto_at = 0.0
         self._partial_timer.stop()
         self._question_timer.stop()
         self._question_held_since = 0.0
@@ -730,8 +739,17 @@ class CopilotPage(BasePage):
             self.services.app_settings.auto_answer
             and self.services.app_settings.ai_ready
         ):
-            if self.services.question_engine.analyze(pending) is None:
+            # Check the fresh segment on its own first: joined live chunks lose
+            # their punctuation, and a question buried in the run-on window
+            # would otherwise only be visible to the manual "answer" button.
+            analysis = self.services.question_engine.analyze(segment.text)
+            if analysis is None:
+                analysis = self.services.question_engine.analyze(
+                    pending, allow_tail=True
+                )
+            if analysis is None:
                 return
+            self._pending_analysis = analysis
             session = self._live_session
             if isinstance(session, BatchLiveSession):
                 self._question_flush_serial = session.flush_serial
@@ -764,13 +782,16 @@ class CopilotPage(BasePage):
                     self._question_timer.start(_QUESTION_RECHECK_MS)
                     return
         self._question_held_since = 0.0
-        analysis = self.services.question_engine.analyze(
-            self._pending_question_text()
-        )
+        analysis = self._pending_analysis
         if analysis is None:
-            return
+            analysis = self.services.question_engine.analyze(
+                self._pending_question_text(), allow_tail=True
+            )
+        self._pending_analysis = None
         self._auto_scan.clear()
-        if self.services.question_engine.should_answer(analysis):
+        if analysis is not None and self.services.question_engine.should_answer(
+            analysis
+        ):
             self._auto_answer(analysis)
 
     def _on_live_error(self, bridge: _LiveBridge, message: str) -> None:
@@ -867,12 +888,14 @@ class CopilotPage(BasePage):
             and self.services.app_settings.ai_ready
         ):
             analysis = self.services.question_engine.analyze(
-                self._pending_question_text() or self._last_transcript_text
+                self._pending_question_text() or self._last_transcript_text,
+                allow_tail=True,
             )
-            if analysis is None:
-                return
+            self._pending_analysis = None
             self._auto_scan.clear()
-            if self.services.question_engine.should_answer(analysis):
+            if analysis is not None and self.services.question_engine.should_answer(
+                analysis
+            ):
                 self._auto_answer(analysis)
 
     def _auto_answer(self, analysis: QuestionAnalysis) -> None:
@@ -880,6 +903,15 @@ class CopilotPage(BasePage):
             return
         if not self.services.app_settings.ai_ready:
             return
+        now = time.monotonic()
+        if (
+            analysis.normalized
+            and analysis.normalized == self._last_auto_key
+            and now - self._last_auto_at < self.services.question_engine.cooldown
+        ):
+            return
+        self._last_auto_key = analysis.normalized
+        self._last_auto_at = now
         if self._busy or self._auto_handle is not None:
             # Answer it as soon as the current answer or request completes so
             # every interviewer question is handled without a manual click.
@@ -1030,6 +1062,9 @@ class CopilotPage(BasePage):
         self.transcript.clear_segments()
         self._live_tail.clear()
         self._auto_scan.clear()
+        self._pending_analysis = None
+        self._last_auto_key = ""
+        self._last_auto_at = 0.0
         self._last_transcript_text = ""
 
     # -- lifecycle ---------------------------------------------------------
