@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Environment / secrets
+.env
+secrets.json
+*.key
+
+# App data
+*.db
+*.db-wal
+*.db-shm
+*.log
+recordings/
+chroma/
+
+# Build artifacts
+build/
+dist/
+*.spec.bak
+screenshots/
+.smoke_data/
+.tmp/
+.pytest_cache/
+.coverage

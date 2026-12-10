@@ -1,0 +1,173 @@
+"""Offscreen boot test: every page constructs, navigates and retranslates."""
+
+from __future__ import annotations
+
+import httpx
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QLineEdit
+
+from services.container import ServiceContainer
+from transcription.models import TranscriptSegment
+from ui.main_window import PAGE_KEYS, STACK_KEYS, MainWindow
+
+
+def _services(tmp_path) -> ServiceContainer:
+    container = ServiceContainer(
+        settings_path=tmp_path / "settings.json",
+        secrets_path=tmp_path / "secrets.json",
+        db_path=tmp_path / "app.db",
+        kb_dir=tmp_path / "chroma",
+        transport=httpx.MockTransport(lambda request: httpx.Response(500)),
+    )
+    container.app_settings.set_api_key("sk-test-ui")
+    return container
+
+
+def test_main_window_boots_and_navigates_every_page(qapp, tmp_path):
+    services = _services(tmp_path)
+    window = MainWindow(services)
+    try:
+        window.show()
+        qapp.processEvents()
+
+        assert set(window.pages) == set(STACK_KEYS)
+        assert window.stack.count() == len(STACK_KEYS)
+        assert window.services is services
+
+        profile = services.profile.get()
+        assert "ESPRIT" in profile["education"]
+        assert "Banque de Tunisie" in profile["experience"]
+        assert services.profile.verified_count() == 0
+        assert not window.profile_page.review_hint.isHidden()
+        assert window.profile_page.verify_pill.text()
+
+        for key in PAGE_KEYS:
+            window.navigate(key)
+            qapp.processEvents()
+            assert window.stack.currentWidget() is window.pages[key]
+            assert window.sidebar._active_key == key  # noqa: SLF001 - assertion only
+
+        for page in window.pages.values():
+            page.retranslate()
+        qapp.processEvents()
+
+        assert len(window._shortcuts) >= len(PAGE_KEYS)  # noqa: SLF001
+        window.resize(1000, 660)
+        qapp.processEvents()
+        assert window.width() >= 1000 and window.height() >= 660
+    finally:
+        window.close()
+        services.shutdown()
+
+
+def test_live_questions_split_across_chunks_are_auto_answered(qapp, tmp_path):
+    services = _services(tmp_path)
+    window = MainWindow(services)
+    page = window.copilot_page
+    answered = []
+    try:
+        page._ensure_session()  # noqa: SLF001 - exercise the live path
+        page._auto_answer = answered.append  # noqa: SLF001 - capture analyses
+
+        page._store_live_segment(  # noqa: SLF001
+            TranscriptSegment(text="You led the migration", start=0.0, end=0.8)
+        )
+        assert answered == []
+
+        page._store_live_segment(  # noqa: SLF001
+            TranscriptSegment(text="yourself?", start=0.9, end=1.2)
+        )
+        QTest.qWait(1300)  # the debounce merges the trailing fragment first
+        assert [item.text for item in answered] == ["You led the migration yourself?"]
+
+        page._store_live_segment(  # noqa: SLF001
+            TranscriptSegment(
+                text="Why did you choose that approach?", start=1.4, end=2.2
+            )
+        )
+        QTest.qWait(1300)
+        assert [item.text for item in answered][-1] == (
+            "Why did you choose that approach?"
+        )
+        assert len(answered) == 2
+    finally:
+        window.close()
+        services.shutdown()
+
+
+def test_async_runner_is_live_while_the_window_is_open(qapp, tmp_path):
+    services = _services(tmp_path)
+    window = MainWindow(services)
+    try:
+        window.show()
+        qapp.processEvents()
+        assert services.runner.loop.is_running()
+    finally:
+        window.close()
+        services.shutdown()
+    assert not services.runner.loop.is_running()
+
+
+def test_empty_link_import_opens_url_dialog_instead_of_an_error(
+    qapp, tmp_path, monkeypatch
+):
+    services = _services(tmp_path)
+    window = MainWindow(services)
+    opened = []
+
+    class FakeDialog:
+        def __init__(self, parent, tr):
+            self.url = ""
+            self.url_edit = QLineEdit()
+            opened.append(self)
+
+        def exec(self):
+            return 0
+
+    monkeypatch.setattr("ui.pages.profile_page.UrlImportDialog", FakeDialog)
+    notices = []
+    window.profile_page.notify.connect(lambda text, kind: notices.append(kind))
+    try:
+        field = window.profile_page._fields["portfolio_url"]  # noqa: SLF001
+        field.setText("")
+        window.profile_page._import_url(field, "portfolio_url")  # noqa: SLF001
+        assert opened
+        assert notices == []
+    finally:
+        window.close()
+        services.shutdown()
+
+
+def test_settings_provider_presets_update_fields(qapp, tmp_path):
+    services = _services(tmp_path)
+    window = MainWindow(services)
+    page = window.settings_page
+    try:
+        page.refresh_from_settings()
+        assert page.provider_combo.currentData() == "xai"
+        assert page.base_url_edit.text() == "https://api.x.ai/v1"
+
+        page.provider_combo.setCurrentIndex(page.provider_combo.findData("groq"))
+        qapp.processEvents()
+        assert page.base_url_edit.text() == "https://api.groq.com/openai/v1"
+        assert page.model_combo.currentText() == "openai/gpt-oss-120b"
+        assert page.stt_model_edit.text() == "whisper-large-v3-turbo"
+        assert not page.get_key_button.isHidden()
+
+        page.provider_combo.setCurrentIndex(page.provider_combo.findData("ollama"))
+        qapp.processEvents()
+        assert page.base_url_edit.text() == "http://localhost:11434/v1"
+        assert page.model_combo.currentText() == "qwen2.5:7b"
+        assert page.key_edit.placeholderText() == page._tr.tr(  # noqa: SLF001
+            "settings.api_key_not_needed"
+        )
+        assert page.get_key_button.isHidden()
+
+        page.provider_combo.setCurrentIndex(page.provider_combo.findData("openrouter"))
+        qapp.processEvents()
+        assert page.base_url_edit.text() == "https://openrouter.ai/api/v1"
+        assert page.stt_model_edit.text() == "none"
+        assert not page.get_key_button.isHidden()
+    finally:
+        window.close()
+        services.shutdown()
