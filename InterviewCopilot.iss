@@ -3,7 +3,7 @@
 ;   "C:\Users\<you>\AppData\Local\Programs\Inno Setup 6\ISCC.exe" InterviewCopilot.iss
 
 #define MyAppName "Interview Copilot"
-#define MyAppVersion "1.1.2"
+#define MyAppVersion "1.1.3"
 #define MyAppPublisher "Interview Copilot"
 #define MyAppExeName "InterviewCopilot.exe"
 #define MyAppId "{{73654CD0-B5D2-45C4-93F5-2BD692971239}"
@@ -30,7 +30,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
 AllowNoIcons=yes
 DisableProgramGroupPage=yes
-VersionInfoVersion=1.1.2.0
+VersionInfoVersion=1.1.3.0
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName} installer
 VersionInfoProductName={#MyAppName}

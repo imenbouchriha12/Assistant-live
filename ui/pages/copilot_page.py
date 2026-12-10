@@ -49,7 +49,9 @@ _LIVE_TAIL_CHARS = 900
 # batch chunks would receive two separate answers.
 _QUESTION_SETTLE_MS = 600
 _QUESTION_RECHECK_MS = 300
-_QUESTION_MAX_HOLD = 12.0
+# If the audio buffer never looks quiet (call background noise), stop holding
+# the answer after this short delay instead of waiting for the end of the call.
+_QUESTION_MAX_HOLD = 2.0
 
 
 class CopilotPage(BasePage):
@@ -89,6 +91,7 @@ class CopilotPage(BasePage):
         self._compact_question = ""
         self._compact_answer = ""
         self._question_held_since = 0.0
+        self._question_flush_serial = 0
 
         self._recorder = AudioRecorder(self)
         self._recorder.level_changed.connect(self._on_level)
@@ -560,6 +563,7 @@ class CopilotPage(BasePage):
         self._partial_timer.stop()
         self._question_timer.stop()
         self._question_held_since = 0.0
+        self._question_flush_serial = 0
         self.services.question_engine.reset_session()
         self._record_started = time.monotonic()
 
@@ -632,6 +636,7 @@ class CopilotPage(BasePage):
         bridge = self._live_bridge
         self._question_timer.stop()
         self._question_held_since = 0.0
+        self._question_flush_serial = 0
         self._live_session = None
         self._live_bridge = None
         self._live_connected = False
@@ -727,6 +732,12 @@ class CopilotPage(BasePage):
         ):
             if self.services.question_engine.analyze(pending) is None:
                 return
+            session = self._live_session
+            if isinstance(session, BatchLiveSession):
+                self._question_flush_serial = session.flush_serial
+            # New transcribed evidence resets the hold: a long question still
+            # arriving in chunks must not be force-answered mid-sentence.
+            self._question_held_since = 0.0
             self._question_timer.start()
 
     def _fire_pending_question(self) -> None:
@@ -739,10 +750,12 @@ class CopilotPage(BasePage):
         session = self._live_session
         if isinstance(session, BatchLiveSession):
             now = time.monotonic()
-            waiting = (
-                session.is_transcribing
-                or session.has_untranscribed_speech()
-                or now - session.last_emit_at < 0.25
+            # Only the next chunk flush can reveal a continuation of the
+            # question. The raw buffer is not a reliable signal: background
+            # noise from the call can keep it non-empty for the whole meeting.
+            waiting = session.is_transcribing or (
+                session.flush_serial == self._question_flush_serial
+                and session.has_untranscribed_speech()
             )
             if waiting:
                 if self._question_held_since == 0.0:
@@ -1010,6 +1023,7 @@ class CopilotPage(BasePage):
         self._partial_timer.stop()
         self._question_timer.stop()
         self._question_held_since = 0.0
+        self._question_flush_serial = 0
         self._cancel_auto_answer()
         self.services.copilot.clear_transcripts(self._session.id)
         self.services.question_engine.reset_session()

@@ -643,6 +643,29 @@ def test_batch_session_flushes_a_short_tail_after_a_long_pause():
         loop.close()
 
 
+def test_batch_session_tracks_chunk_flushes():
+    loop = asyncio.new_event_loop()
+    try:
+        session = BatchLiveSession(
+            client=object(),
+            config=StreamingConfig(sample_rate=16000),
+            loop=loop,
+            on_update=lambda update: None,
+            chunk_seconds=1.0,
+            max_chunk_seconds=2.0,
+            silence_threshold=200.0,
+        )
+        assert session.flush_serial == 0
+        tone = (np.sin(np.linspace(0, 80, 35200)) * 8000).astype("<i2")
+        session.push_audio(tone.tobytes(), sample_rate=16000, channels=1)
+        assert session.flush_serial == 0
+        assert session._take_chunk(final=False) is not None
+        assert session.flush_serial == 1
+        session.cancel()
+    finally:
+        loop.close()
+
+
 def test_batch_session_reports_full_utterance_readiness():
     loop = asyncio.new_event_loop()
     try:

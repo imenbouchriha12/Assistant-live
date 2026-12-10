@@ -585,6 +585,7 @@ class BatchLiveSession:
         self._inflight = False
         self._short_flush = False
         self._last_emit = 0.0
+        self._flush_serial = 0
 
     @property
     def is_active(self) -> bool:
@@ -603,6 +604,17 @@ class BatchLiveSession:
     def last_emit_at(self) -> float:
         """Monotonic time of the last finalized transcript emission."""
         return self._last_emit
+
+    @property
+    def flush_serial(self) -> int:
+        """Number of audio chunks taken since the session started.
+
+        A question can be detected in one chunk while the rest of the sentence
+        is still buffered. Waiting for the next flush (bounded by the caller)
+        confirms whether the utterance was complete without waiting for the
+        raw buffer to empty, which background noise may never allow.
+        """
+        return self._flush_serial
 
     def has_untranscribed_speech(self) -> bool:
         """True when buffered audio still contains speech to transcribe."""
@@ -744,6 +756,7 @@ class BatchLiveSession:
             del self._buffer[:size]
             start = self._offset
             self._offset += duration
+            self._flush_serial += 1
         self._short_flush = False
         return data, start, duration
 
