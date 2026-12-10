@@ -24,7 +24,7 @@ from services.question_engine import QuestionAnalysis
 from transcription.audio_recorder import AudioRecorder
 from transcription.models import LiveUpdate, TranscriptSegment
 from transcription.loopback import is_available as loopback_available
-from transcription.streaming import LiveSession
+from transcription.streaming import BatchLiveSession, LiveSession
 from ui import icons
 from ui.base import BasePage, PageHeader, StatusPill, icon_button, primary_button
 from ui.dialogs.confirm import ConfirmDialog
@@ -44,6 +44,12 @@ class _LiveBridge(QObject):
 
 _LIVE_TAIL_SEGMENTS = 6
 _LIVE_TAIL_CHARS = 900
+# A detected question is answered only once the speaker has stopped and every
+# captured chunk has been transcribed, otherwise a question split across two
+# batch chunks would receive two separate answers.
+_QUESTION_SETTLE_MS = 600
+_QUESTION_RECHECK_MS = 300
+_QUESTION_MAX_HOLD = 12.0
 
 
 class CopilotPage(BasePage):
@@ -82,6 +88,7 @@ class CopilotPage(BasePage):
         self._auto_stream_used = False
         self._compact_question = ""
         self._compact_answer = ""
+        self._question_held_since = 0.0
 
         self._recorder = AudioRecorder(self)
         self._recorder.level_changed.connect(self._on_level)
@@ -95,12 +102,12 @@ class CopilotPage(BasePage):
         self._partial_timer.setInterval(400)
         self._partial_timer.timeout.connect(self._answer_partial)
 
-        # Batch STT can split one question across two chunks. When a complete
-        # question is seen, wait briefly so a trailing fragment is merged in
-        # before answering; each new segment restarts this timer.
+        # Batch STT cuts audio into chunks, so a question can be split across
+        # two finalized segments. The timer only schedules a check: the answer
+        # itself waits until the live session has no captured speech left.
         self._question_timer = QTimer(self)
         self._question_timer.setSingleShot(True)
-        self._question_timer.setInterval(1100)
+        self._question_timer.setInterval(_QUESTION_SETTLE_MS)
         self._question_timer.timeout.connect(self._fire_pending_question)
 
         self._build_ui()
@@ -552,6 +559,7 @@ class CopilotPage(BasePage):
         self._auto_scan.clear()
         self._partial_timer.stop()
         self._question_timer.stop()
+        self._question_held_since = 0.0
         self.services.question_engine.reset_session()
         self._record_started = time.monotonic()
 
@@ -623,6 +631,7 @@ class CopilotPage(BasePage):
         session = self._live_session
         bridge = self._live_bridge
         self._question_timer.stop()
+        self._question_held_since = 0.0
         self._live_session = None
         self._live_bridge = None
         self._live_connected = False
@@ -727,6 +736,21 @@ class CopilotPage(BasePage):
             or self._session is None
         ):
             return
+        session = self._live_session
+        if isinstance(session, BatchLiveSession):
+            now = time.monotonic()
+            waiting = (
+                session.is_transcribing
+                or session.has_untranscribed_speech()
+                or now - session.last_emit_at < 0.25
+            )
+            if waiting:
+                if self._question_held_since == 0.0:
+                    self._question_held_since = now
+                if now - self._question_held_since < _QUESTION_MAX_HOLD:
+                    self._question_timer.start(_QUESTION_RECHECK_MS)
+                    return
+        self._question_held_since = 0.0
         analysis = self.services.question_engine.analyze(
             self._pending_question_text()
         )
@@ -985,6 +1009,7 @@ class CopilotPage(BasePage):
             return
         self._partial_timer.stop()
         self._question_timer.stop()
+        self._question_held_since = 0.0
         self._cancel_auto_answer()
         self.services.copilot.clear_transcripts(self._session.id)
         self.services.question_engine.reset_session()

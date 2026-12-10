@@ -16,7 +16,10 @@ import contextlib
 import io
 import json
 import logging
+import re
 import threading
+import time
+import unicodedata
 import wave
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -429,6 +432,113 @@ class LiveSession:
             logger.exception("STT callback failed")
 
 
+_ALLOWED_STT_LANGUAGES = frozenset({"fr", "en", "ar"})
+# Whisper invents these on background noise and silence, most often in the
+# wrong language; dropping them keeps noise out of the live transcript and
+# stops the auto-answer from reacting to it.
+_HALLUCINATION_PHRASES = (
+    "продолжение следует",
+    "субтитры",
+    "спасибо за просмотр",
+    "до встречи",
+    "thank you for watching",
+    "thanks for watching",
+    "subtitles by",
+    "sous-titres",
+    "sous titres",
+    "amara.org",
+)
+_ALLOWED_ONE_WORD = frozenset(
+    {
+        "oui",
+        "non",
+        "yes",
+        "no",
+        "ok",
+        "okay",
+        "merci",
+        "thanks",
+        "thank",
+        "bonjour",
+        "hello",
+        "pardon",
+        "comment",
+        "quoi",
+        "what",
+        "why",
+        "how",
+        "when",
+        "where",
+        "who",
+        "salut",
+        "bonsoir",
+    }
+)
+_FOREIGN_SCRIPTS = (
+    "CYRILLIC",
+    "GREEK",
+    "CJK",
+    "HIRAGANA",
+    "KATAKANA",
+    "HANGUL",
+    "HEBREW",
+    "DEVANAGARI",
+    "THAI",
+    "ARMENIAN",
+    "GEORGIAN",
+)
+_WORD_RE = re.compile(r"\s+")
+
+
+def is_plausible_transcript(text: str, language: str, expected: str = "") -> bool:
+    """Reject hallucinated noise picked up by batch speech-to-text.
+
+    Whisper invents short phrases (often Cyrillic or another language) when a
+    chunk contains only noise or a distant speaker. The app interviews in
+    French, English or Arabic, so a result in an unsupported language, in a
+    foreign script, or a lone meaningless word is discarded instead of being
+    shown as a question.
+    """
+    cleaned = " ".join((text or "").split()).strip()
+    if not cleaned:
+        return False
+    lowered = cleaned.casefold()
+    stripped = lowered.strip(" .?!…,;:،؟-'\"«»“”")
+    if any(phrase in stripped for phrase in _HALLUCINATION_PHRASES):
+        return False
+    words = [
+        word
+        for word in _WORD_RE.split(stripped)
+        if any(ch.isalnum() for ch in word)
+    ]
+    if not words:
+        return False
+    if len(words) == 1 and words[0] not in _ALLOWED_ONE_WORD and not words[0].isdigit():
+        return False
+
+    detected = (language or "").strip().lower()
+    wanted = (expected or "").strip().lower()
+    if wanted == "auto":
+        wanted = ""
+    if detected:
+        if wanted:
+            if detected != wanted:
+                return False
+        elif detected not in _ALLOWED_STT_LANGUAGES:
+            return False
+
+    letters = [char for char in cleaned if char.isalpha()]
+    if letters:
+        foreign = sum(
+            1
+            for char in letters
+            if unicodedata.name(char, "").startswith(_FOREIGN_SCRIPTS)
+        )
+        if foreign / len(letters) > 0.25:
+            return False
+    return True
+
+
 class BatchLiveSession:
     """Chunked live transcription for OpenAI-compatible speech endpoints.
 
@@ -474,6 +584,9 @@ class BatchLiveSession:
         self._chunks = 0
         self._last_transcript = ""
         self._future: Any = None
+        self._inflight = False
+        self._short_flush = False
+        self._last_emit = 0.0
 
     @property
     def is_active(self) -> bool:
@@ -482,6 +595,23 @@ class BatchLiveSession:
     @property
     def emitted_count(self) -> int:
         return self._emitted_count
+
+    @property
+    def is_transcribing(self) -> bool:
+        """True while a captured chunk is being sent to the speech endpoint."""
+        return self._inflight
+
+    @property
+    def last_emit_at(self) -> float:
+        """Monotonic time of the last finalized transcript emission."""
+        return self._last_emit
+
+    def has_untranscribed_speech(self) -> bool:
+        """True when buffered audio still contains speech to transcribe."""
+        window = int(self.config.sample_rate * 3.0) * 2
+        with self._buffer_lock:
+            data = bytes(self._buffer[-window:]) if self._buffer else b""
+        return self._has_voice(boost_pcm16(data))
 
     def start(self) -> None:
         if self._started:
@@ -557,39 +687,49 @@ class BatchLiveSession:
     def _ready_to_flush(self) -> bool:
         """Cut only after a pause so a question is not split mid-sentence.
 
-        Fixed chunk sizes slice speech arbitrarily; waiting for a short quiet
-        tail (bounded by ``max_chunk_seconds``) keeps interviewer questions
-        whole for the transcriber and the question detector.
+        Fixed chunk sizes slice speech arbitrarily; waiting for a quiet tail
+        (bounded by ``max_chunk_seconds``) keeps interviewer questions whole.
+        Leftover audio shorter than a full chunk is also flushed once a longer
+        pause confirms the speaker stopped; otherwise it would sit in the
+        buffer and get merged with the next question.
         """
         duration = self._buffered_seconds()
-        if duration < self._chunk_seconds:
-            return False
+        self._short_flush = False
         if duration >= self._max_chunk_seconds:
             return True
-        return self._trailing_silence()
+        if duration >= self._chunk_seconds:
+            return self._trailing_silence()
+        self._short_flush = self._trailing_silence(0.9)
+        return self._short_flush
 
-    def _trailing_silence(self) -> bool:
-        """True when the buffer ends on a pause rather than mid-speech.
+    def _trailing_silence(self, seconds: float = 0.55) -> bool:
+        """True when the buffer ends on a pause of at least ``seconds``.
 
         An absolute floor alone mistakes quiet interviewer audio (heard via
         speakers) for silence and slices a question apart. Comparing the tail
-        with the loudest recent block keeps continuous soft speech whole while
-        still cutting at genuine pauses and in noisy rooms.
+        RMS with the loudest recent block keeps continuous soft speech whole,
+        while requiring a longer quiet tail stops short thinking pauses from
+        cutting a question in two.
         """
-        window = int(self.config.sample_rate * 0.3) * 2
-        context = int(self.config.sample_rate * 2.0) * 2
+        rate = self.config.sample_rate
+        tail_len = max(1, int(rate * max(0.2, seconds)))
+        context_len = int(rate * (max(0.2, seconds) + 2.0))
         with self._buffer_lock:
-            size = min(len(self._buffer), context)
-            data = bytes(self._buffer[-size:]) if size >= window else b""
-        if len(data) < window:
+            size = min(len(self._buffer), context_len * 2)
+            data = bytes(self._buffer[-size:]) if size >= tail_len * 2 else b""
+        if len(data) < tail_len * 2:
             return False
         usable = len(data) - (len(data) % 2)
         samples = np.abs(np.frombuffer(data[:usable], dtype="<i2")).astype(np.float32)
-        tail = float(samples[-(window // 2) :].mean())
-        block = max(1, int(self.config.sample_rate * 0.25))
+        tail = float(np.sqrt(np.mean(np.square(samples[-tail_len:]))))
+        block = max(1, int(rate * 0.25))
         blocks = samples[: (samples.size // block) * block].reshape(-1, block)
-        speech_level = float(blocks.mean(axis=1).max()) if blocks.size else tail
-        return tail < max(self._silence_threshold, speech_level * 0.35)
+        if blocks.size:
+            levels = np.sqrt(np.mean(np.square(blocks), axis=1))
+            speech_level = float(levels.max())
+        else:
+            speech_level = tail
+        return tail < max(self._silence_threshold, speech_level * 0.45)
 
     def _take_chunk(self, final: bool) -> tuple[bytes, float, float] | None:
         with self._buffer_lock:
@@ -597,7 +737,7 @@ class BatchLiveSession:
             if size <= 0:
                 return None
             duration = size / 2.0 / self.config.sample_rate
-            if not final and duration < self._chunk_seconds:
+            if not final and duration < self._chunk_seconds and not self._short_flush:
                 return None
             if duration < 0.15:
                 self._buffer.clear()
@@ -606,6 +746,7 @@ class BatchLiveSession:
             del self._buffer[:size]
             start = self._offset
             self._offset += duration
+        self._short_flush = False
         return data, start, duration
 
     async def _flush(self, final: bool) -> None:
@@ -620,6 +761,7 @@ class BatchLiveSession:
             return
         self._chunks += 1
         wav = self._wav_bytes(data)
+        self._inflight = True
         try:
             result = await self._client.stt_bytes(
                 wav,
@@ -633,8 +775,13 @@ class BatchLiveSession:
             if "no speech" in str(exc).casefold():
                 return
             raise
+        finally:
+            self._inflight = False
         text = (result.text or "").strip()
         if not text:
+            return
+        if not is_plausible_transcript(text, result.language, self.config.language):
+            logger.debug("Discarded implausible live transcript: %r", text)
             return
         self._last_transcript = text
         words = self._offset_words(result.words, start)
@@ -648,6 +795,7 @@ class BatchLiveSession:
         if not segments:
             return
         self._emitted_count += len(segments)
+        self._last_emit = time.monotonic()
         self._safe_call(
             self._on_update,
             LiveUpdate(

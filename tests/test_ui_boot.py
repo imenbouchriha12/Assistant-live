@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
+import numpy as np
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLineEdit
 
 from services.container import ServiceContainer
 from transcription.models import TranscriptSegment
+from transcription.streaming import BatchLiveSession, StreamingConfig
 from ui.main_window import PAGE_KEYS, STACK_KEYS, MainWindow
 
 
@@ -93,6 +97,48 @@ def test_live_questions_split_across_chunks_are_auto_answered(qapp, tmp_path):
     finally:
         window.close()
         services.shutdown()
+
+
+def test_question_answer_waits_for_untranscribed_batch_audio(qapp, tmp_path):
+    services = _services(tmp_path)
+    window = MainWindow(services)
+    page = window.copilot_page
+    answered = []
+    loop = asyncio.new_event_loop()
+    session = BatchLiveSession(
+        client=object(),
+        config=StreamingConfig(sample_rate=16000),
+        loop=loop,
+        on_update=lambda update: None,
+        chunk_seconds=1.8,
+    )
+    try:
+        page._ensure_session()  # noqa: SLF001 - exercise the live path
+        page._live_session = session  # noqa: SLF001
+        page._auto_answer = answered.append  # noqa: SLF001 - capture analyses
+
+        speech = (np.sin(np.linspace(0, 40, 8000)) * 8000).astype("<i2")
+        session.push_audio(speech.tobytes(), sample_rate=16000, channels=1)
+        session._inflight = True  # noqa: SLF001 - a chunk is being transcribed
+
+        page._store_live_segment(  # noqa: SLF001
+            TranscriptSegment(
+                text="Why did you choose that approach?", start=0.0, end=1.2
+            )
+        )
+        QTest.qWait(900)
+        assert answered == []  # the tail of the question is still in flight
+
+        session._inflight = False  # noqa: SLF001
+        session._buffer.clear()  # noqa: SLF001
+        QTest.qWait(800)
+        assert [item.text for item in answered] == [
+            "Why did you choose that approach?"
+        ]
+    finally:
+        window.close()
+        services.shutdown()
+        loop.close()
 
 
 def test_async_runner_is_live_while_the_window_is_open(qapp, tmp_path):

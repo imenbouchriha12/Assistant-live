@@ -14,7 +14,12 @@ from transcription.audio_recorder import AudioRecorder
 from transcription.audio_utils import boost_pcm16, pcm16_duration, pcm16_normalize
 from transcription.models import TranscriptSegment
 from transcription.question_detector import QuestionGate, detect_question, is_complete_question
-from transcription.streaming import BatchLiveSession, StreamingConfig, build_stream_url
+from transcription.streaming import (
+    BatchLiveSession,
+    StreamingConfig,
+    build_stream_url,
+    is_plausible_transcript,
+)
 from transcription.transcription_service import TranscriptionService
 
 
@@ -500,7 +505,47 @@ class FakeBatchSttClient:
         )
 
 
-def test_trailing_silence_is_relative_to_recent_speech_level():
+def test_discards_whisper_hallucinations_from_background_noise():
+    # Latin noise exclamations and Russian "to be continued" style output are
+    # classic Whisper hallucinations on silence or distant audio.
+    assert not is_plausible_transcript("Aduh.", "id")
+    assert not is_plausible_transcript("Amo?", "it")
+    assert not is_plausible_transcript("Mbl YBVIAMM.", "ru")
+    assert not is_plausible_transcript(
+        "n poAonxeH91e cneAyeT.", "ru"
+    )
+    assert not is_plausible_transcript(
+        "Ceiuac Mbl YB\"AVIM.", "ru"
+    )
+    assert not is_plausible_transcript("Продолжение следует...", "ru")
+    assert not is_plausible_transcript("Thank you for watching!", "en")
+    assert not is_plausible_transcript("Sous-titres réalisés par la communauté", "fr")
+    # A lone word that is not a real answer or question is dropped too.
+    assert not is_plausible_transcript("Blah", "en")
+
+
+def test_keeps_real_interview_questions_and_answers():
+    assert is_plausible_transcript(
+        "Pouvez-vous me parler de votre expérience ?", "fr"
+    )
+    assert is_plausible_transcript("Why did you choose that approach?", "en")
+    assert is_plausible_transcript("ما هي نقاط قوتك؟", "ar")
+    assert is_plausible_transcript("Oui.", "fr")
+    assert is_plausible_transcript("Yes.", "en")
+    assert is_plausible_transcript("Comment ?", "fr")
+    # Fixed language settings reject a result in another language.
+    assert not is_plausible_transcript("Продолжение следует", "ru", "fr")
+    assert not is_plausible_transcript("Hello there, how are you?", "en", "fr")
+    # Automatic detection accepts the three interview languages.
+    assert is_plausible_transcript("Tell me about your project.", "en", "auto")
+
+
+def test_mixing_real_text_with_cyrillic_noise_is_rejected():
+    assert not is_plausible_transcript("Очень Mbl YBVIAMM today", "ru")
+    assert is_plausible_transcript("Notre projet OVH fonctionne bien.", "fr")
+
+
+
     loop = asyncio.new_event_loop()
     try:
         session = BatchLiveSession(
@@ -518,7 +563,7 @@ def test_trailing_silence_is_relative_to_recent_speech_level():
 
         loud = (np.sin(np.linspace(0, 400, 16000)) * 3000).astype("<i2")
         session.push_audio(loud.tobytes(), sample_rate=16000, channels=1)
-        dip = (np.sin(np.linspace(0, 80, 6400)) * 500).astype("<i2")
+        dip = (np.sin(np.linspace(0, 80, 9600)) * 500).astype("<i2")
         session.push_audio(dip.tobytes(), sample_rate=16000, channels=1)
         assert session._trailing_silence()  # clear drop after louder speech
         session.cancel()
@@ -545,6 +590,11 @@ def test_batch_session_waits_for_a_pause_before_cutting_a_chunk():
         session.push_audio(
             np.zeros(4800, dtype="<i2").tobytes(), sample_rate=16000, channels=1
         )
+        assert not session._ready_to_flush()  # a 0.3 s dip is not a turn boundary
+
+        session.push_audio(
+            np.zeros(8000, dtype="<i2").tobytes(), sample_rate=16000, channels=1
+        )
         assert session._ready_to_flush()
 
         capped = BatchLiveSession(
@@ -560,6 +610,55 @@ def test_batch_session_waits_for_a_pause_before_cutting_a_chunk():
         assert capped._ready_to_flush()  # bounded latency without a pause
         session.cancel()
         capped.cancel()
+    finally:
+        loop.close()
+
+
+def test_batch_session_flushes_a_short_tail_after_a_long_pause():
+    loop = asyncio.new_event_loop()
+    try:
+        session = BatchLiveSession(
+            client=object(),
+            config=StreamingConfig(sample_rate=16000),
+            loop=loop,
+            on_update=lambda update: None,
+            chunk_seconds=1.8,
+            max_chunk_seconds=6.0,
+            silence_threshold=200.0,
+        )
+        speech = (np.sin(np.linspace(0, 40, 8000)) * 8000).astype("<i2")  # 0.5 s
+        pause = np.zeros(16000, dtype="<i2")  # 1.0 s
+        session.push_audio(
+            np.concatenate([speech, pause]).tobytes(),
+            sample_rate=16000,
+            channels=1,
+        )
+        assert session._buffered_seconds() < session._chunk_seconds
+        assert session._ready_to_flush()  # leftover audio must not leak into the next question
+        assert session._take_chunk(final=False) is not None
+        session.cancel()
+    finally:
+        loop.close()
+
+
+def test_batch_session_reports_full_utterance_readiness():
+    loop = asyncio.new_event_loop()
+    try:
+        session = BatchLiveSession(
+            client=object(),
+            config=StreamingConfig(sample_rate=16000),
+            loop=loop,
+            on_update=lambda update: None,
+            chunk_seconds=1.8,
+            max_chunk_seconds=6.0,
+            silence_threshold=200.0,
+        )
+        assert not session.has_untranscribed_speech()
+        speech = (np.sin(np.linspace(0, 40, 8000)) * 8000).astype("<i2")
+        session.push_audio(speech.tobytes(), sample_rate=16000, channels=1)
+        assert session.has_untranscribed_speech()
+        assert not session.is_transcribing
+        session.cancel()
     finally:
         loop.close()
 
@@ -583,7 +682,7 @@ def test_batch_live_session_transcribes_buffered_audio():
     try:
         session.start()
         speech = (np.sin(np.linspace(0, 40, 19200)) * 8000).astype("<i2")
-        pause = np.zeros(6400, dtype="<i2")  # 400 ms of silence closes the chunk
+        pause = np.zeros(14400, dtype="<i2")  # 900 ms of silence closes the chunk
         session.push_audio(
             np.concatenate([speech, pause]).tobytes(),
             sample_rate=16000,
@@ -626,7 +725,7 @@ def test_batch_session_forwards_previous_text_as_prompt():
         chunk_seconds=1.0,
     )
     speech = (np.sin(np.linspace(0, 40, 19200)) * 8000).astype("<i2")
-    pause = np.zeros(6400, dtype="<i2")
+    pause = np.zeros(14400, dtype="<i2")
     try:
         session.start()
         session.push_audio(

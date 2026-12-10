@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 APP_NAME = "InterviewCopilot"
 APP_DISPLAY_NAME = "Interview Copilot"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 ORG_NAME = "InterviewCopilot"
 APP_TAGLINE = "AI interview assistant"
 
