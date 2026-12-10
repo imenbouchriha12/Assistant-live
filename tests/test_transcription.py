@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from ai.grok_client import SttFileResult
-from core.exceptions import TranscriptionError
+from core.exceptions import RateLimitError, TranscriptionError
 from PySide6.QtMultimedia import QAudioFormat
 
 from transcription.assembler import TranscriptAssembler
@@ -478,8 +478,10 @@ def test_service_rejects_live_without_stt_support():
 class FakeBatchSttClient:
     stt_style = "openai"
 
-    def __init__(self):
+    def __init__(self, text="Hello world.", language="en"):
         self.calls = []
+        self.text = text
+        self.language = language
 
     async def stt_bytes(
         self, data, *, filename, model, language=None, prompt=None, timeout=180.0
@@ -495,8 +497,8 @@ class FakeBatchSttClient:
             }
         )
         return SttFileResult(
-            text="Hello world.",
-            language="en",
+            text=self.text,
+            language=self.language,
             duration=1.0,
             words=[
                 {"text": "Hello", "start": 0.0, "end": 0.2},
@@ -540,6 +542,15 @@ def test_keeps_real_interview_questions_and_answers():
     assert is_plausible_transcript("Hello there, how are you?", "en")
     assert is_plausible_transcript("Tell me about your project.", "en")
     assert is_plausible_transcript("ما هي نقاط قوتك؟", "ar")
+    # Groq/OpenAI verbose_json returns full language names; xAI uses codes and
+    # some endpoints add a region. All three forms must be accepted.
+    assert is_plausible_transcript(
+        "Pouvez-vous me parler de votre expérience ?", "French"
+    )
+    assert is_plausible_transcript("Why did you choose that approach?", "English")
+    assert is_plausible_transcript("ما هي نقاط قوتك؟", "Arabic")
+    assert is_plausible_transcript("Comment gérez-vous le stress ?", "fr-FR")
+    assert not is_plausible_transcript("Il nostro corso gratuito.", "Italian")
 
 
 def test_mixing_real_text_with_cyrillic_noise_is_rejected():
@@ -733,6 +744,101 @@ def test_batch_live_session_transcribes_buffered_audio():
     assert client.calls[0]["data"].startswith(b"RIFF")
     assert session.emitted_count >= 1
     assert updates[0].segments[0].text == "Hello world."
+
+
+def test_batch_session_accepts_full_language_names_from_groq():
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    client = FakeBatchSttClient(
+        text="Pouvez-vous vous présenter ?", language="French"
+    )
+    updates = []
+    closed = threading.Event()
+
+    session = BatchLiveSession(
+        client=client,
+        config=StreamingConfig(model="whisper-large-v3-turbo", sample_rate=16000),
+        loop=loop,
+        on_update=updates.append,
+        on_close=closed.set,
+        chunk_seconds=1.0,
+    )
+    try:
+        session.start()
+        speech = (np.sin(np.linspace(0, 40, 19200)) * 8000).astype("<i2")
+        pause = np.zeros(14400, dtype="<i2")
+        session.push_audio(
+            np.concatenate([speech, pause]).tobytes(),
+            sample_rate=16000,
+            channels=1,
+        )
+        deadline = time.monotonic() + 5.0
+        while not updates and time.monotonic() < deadline:
+            time.sleep(0.05)
+        session.stop()
+        assert closed.wait(timeout=5.0)
+    finally:
+        session.cancel()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(timeout=5.0)
+        loop.close()
+
+    assert updates
+    assert updates[0].segments[0].text == "Pouvez-vous vous présenter ?"
+
+
+class FlakyRateLimitSttClient(FakeBatchSttClient):
+    def __init__(self):
+        super().__init__(text="Pouvez-vous vous présenter ?", language="French")
+        self.failures = 1
+
+    async def stt_bytes(self, data, **kwargs):
+        if self.failures:
+            self.failures -= 1
+            raise RateLimitError("rate limit reached")
+        return await super().stt_bytes(data, **kwargs)
+
+
+def test_batch_session_survives_a_rate_limit_and_keeps_listening():
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    client = FlakyRateLimitSttClient()
+    updates = []
+    closed = threading.Event()
+
+    session = BatchLiveSession(
+        client=client,
+        config=StreamingConfig(model="whisper-large-v3-turbo", sample_rate=16000),
+        loop=loop,
+        on_update=updates.append,
+        on_close=closed.set,
+        chunk_seconds=1.0,
+    )
+    try:
+        session.start()
+        speech = (np.sin(np.linspace(0, 40, 19200)) * 8000).astype("<i2")
+        pause = np.zeros(14400, dtype="<i2")
+        session.push_audio(
+            np.concatenate([speech, pause]).tobytes(),
+            sample_rate=16000,
+            channels=1,
+        )
+        deadline = time.monotonic() + 8.0
+        while not updates and time.monotonic() < deadline:
+            time.sleep(0.05)
+        session.stop()
+        assert closed.wait(timeout=5.0)
+    finally:
+        session.cancel()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(timeout=5.0)
+        loop.close()
+
+    assert updates
+    assert updates[0].segments[0].text == "Pouvez-vous vous présenter ?"
+    assert session.is_active is False
 
 
 def test_batch_session_forwards_previous_text_as_prompt_for_a_fixed_language():

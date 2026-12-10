@@ -11,7 +11,7 @@ L'application fonctionne avec **xAI Grok**, **Groq (offre gratuite)**, un modèl
 local **Ollama**, les modèles gratuits **OpenRouter** ou tout endpoint
 compatible OpenAI.
 
-[![Version](https://img.shields.io/badge/version-1.1.3-6C5CE7)](https://github.com/imenbouchriha12/Assistant-live/releases)
+[![Version](https://img.shields.io/badge/version-1.1.4-6C5CE7)](https://github.com/imenbouchriha12/Assistant-live/releases)
 [![Plateforme](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)](#prérequis)
 [![Python](https://img.shields.io/badge/Python-3.11-3776AB)](https://www.python.org/downloads/release/python-3119/)
 

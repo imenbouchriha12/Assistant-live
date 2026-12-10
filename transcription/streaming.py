@@ -433,6 +433,130 @@ class LiveSession:
 
 
 _ALLOWED_STT_LANGUAGES = frozenset({"fr", "en", "ar"})
+# Whisper/OpenAI-compatible endpoints return full language names ("French",
+# "English") while xAI returns ISO codes; normalize both before filtering.
+_STT_LANGUAGE_ALIASES = {
+    "fr": "fr",
+    "fra": "fr",
+    "fre": "fr",
+    "french": "fr",
+    "francais": "fr",
+    "français": "fr",
+    "en": "en",
+    "eng": "en",
+    "english": "en",
+    "anglais": "en",
+    "ar": "ar",
+    "ara": "ar",
+    "arabic": "ar",
+    "arabe": "ar",
+    "it": "it",
+    "ita": "it",
+    "italian": "it",
+    "italien": "it",
+    "es": "es",
+    "spa": "es",
+    "spanish": "es",
+    "espagnol": "es",
+    "de": "de",
+    "deu": "de",
+    "ger": "de",
+    "german": "de",
+    "allemand": "de",
+    "pt": "pt",
+    "por": "pt",
+    "portuguese": "pt",
+    "portugais": "pt",
+    "nl": "nl",
+    "dut": "nl",
+    "nld": "nl",
+    "dutch": "nl",
+    "neerlandais": "nl",
+    "tr": "tr",
+    "tur": "tr",
+    "turkish": "tr",
+    "turc": "tr",
+    "ru": "ru",
+    "rus": "ru",
+    "russian": "ru",
+    "russe": "ru",
+    "uk": "uk",
+    "ukr": "uk",
+    "ukrainian": "uk",
+    "pl": "pl",
+    "pol": "pl",
+    "polish": "pl",
+    "ro": "ro",
+    "ron": "ro",
+    "romanian": "ro",
+    "el": "el",
+    "ell": "el",
+    "greek": "el",
+    "zh": "zh",
+    "zho": "zh",
+    "chi": "zh",
+    "chinese": "zh",
+    "ja": "ja",
+    "jpn": "ja",
+    "japanese": "ja",
+    "ko": "ko",
+    "kor": "ko",
+    "korean": "ko",
+    "hi": "hi",
+    "hin": "hi",
+    "hindi": "hi",
+    "ur": "ur",
+    "urd": "ur",
+    "urdu": "ur",
+    "fa": "fa",
+    "fas": "fa",
+    "per": "fa",
+    "persian": "fa",
+    "he": "he",
+    "heb": "he",
+    "hebrew": "he",
+    "vi": "vi",
+    "vie": "vi",
+    "vietnamese": "vi",
+    "th": "th",
+    "tha": "th",
+    "thai": "th",
+    "sv": "sv",
+    "swe": "sv",
+    "swedish": "sv",
+    "da": "da",
+    "dan": "da",
+    "danish": "da",
+    "no": "no",
+    "nor": "no",
+    "norwegian": "no",
+    "fi": "fi",
+    "fin": "fi",
+    "finnish": "fi",
+    "cs": "cs",
+    "ces": "cs",
+    "czech": "cs",
+    "hu": "hu",
+    "hun": "hu",
+    "hungarian": "hu",
+    "id": "id",
+    "ind": "id",
+    "indonesian": "id",
+    "ms": "ms",
+    "msa": "ms",
+    "malay": "ms",
+    "tl": "tl",
+    "tgl": "tl",
+    "tagalog": "tl",
+}
+
+
+def _normalize_stt_language(language: str | None) -> str:
+    token = (language or "").strip().lower().replace("_", "-")
+    if not token:
+        return ""
+    token = token.split("-")[0].split("(")[0].strip()
+    return _STT_LANGUAGE_ALIASES.get(token, token)
 # Whisper invents these on background noise and silence, most often in the
 # wrong language; dropping them keeps noise out of the live transcript and
 # stops the auto-answer from reacting to it.
@@ -517,12 +641,17 @@ def is_plausible_transcript(text: str, language: str) -> bool:
     if len(words) == 1 and words[0] not in _ALLOWED_ONE_WORD and not words[0].isdigit():
         return False
 
-    detected = (language or "").strip().lower()
-    if detected and detected not in _ALLOWED_STT_LANGUAGES:
-        # Interviews happen in French, English or Arabic; anything else on a
-        # noise chunk is a Whisper invention. A language different from the
-        # configured one is still kept: bilingual interviews switch languages
-        # mid-sentence and must not be discarded.
+    detected = _normalize_stt_language(language)
+    if (
+        detected
+        and detected not in _ALLOWED_STT_LANGUAGES
+        and len(detected) <= 3
+    ):
+        # Interviews happen in French, English or Arabic; a recognized other
+        # language on a noise chunk is a Whisper invention. A language
+        # different from the configured one is still kept: bilingual
+        # interviews switch languages mid-sentence. Unknown/unnormalized
+        # values (for example "auto") must not reject real speech.
         return False
 
     letters = [char for char in cleaned if char.isalpha()]
@@ -586,6 +715,8 @@ class BatchLiveSession:
         self._short_flush = False
         self._last_emit = 0.0
         self._flush_serial = 0
+        self._last_request_at = 0.0
+        self._min_request_interval = 0.0
 
     @property
     def is_active(self) -> bool:
@@ -780,21 +911,52 @@ class BatchLiveSession:
             # out translated. Let it detect each chunk on its own.
             prompt = None
         self._inflight = True
+        result: Any = None
         try:
-            result = await self._client.stt_bytes(
-                wav,
-                filename=f"live-{self._chunks:04d}.wav",
-                model=self.config.model,
-                language=self.config.language,
-                prompt=prompt,
-                timeout=90.0,
-            )
-        except AIError as exc:
-            if "no speech" in str(exc).casefold():
-                return
-            raise
+            for attempt in range(4):
+                if self._min_request_interval and self._last_request_at:
+                    wait = self._min_request_interval - (
+                        time.monotonic() - self._last_request_at
+                    )
+                    if wait > 0:
+                        await asyncio.sleep(wait)
+                self._last_request_at = time.monotonic()
+                try:
+                    result = await self._client.stt_bytes(
+                        wav,
+                        filename=f"live-{self._chunks:04d}.wav",
+                        model=self.config.model,
+                        language=self.config.language,
+                        prompt=prompt,
+                        timeout=90.0,
+                    )
+                    break
+                except AIError as exc:
+                    if "no speech" in str(exc).casefold():
+                        return
+                    if not isinstance(exc, RateLimitError):
+                        raise
+                    # Groq's free tier allows 20 requests/minute. Pace the
+                    # session instead of letting the rate limit kill it, and
+                    # retry the current chunk so no question is lost.
+                    self._min_request_interval = max(
+                        self._min_request_interval, 3.2
+                    )
+                    if attempt >= 3:
+                        logger.warning(
+                            "STT rate limit persisted; dropping one live chunk"
+                        )
+                        self._emit_error(to_user_message(exc))
+                        return
+                    delay = 2.5 * (attempt + 1)
+                    logger.warning(
+                        "STT rate limited; retrying in %.1fs", delay
+                    )
+                    await asyncio.sleep(delay)
         finally:
             self._inflight = False
+        if result is None:
+            return
         text = (result.text or "").strip()
         if not text:
             return
