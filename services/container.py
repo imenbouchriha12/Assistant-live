@@ -32,6 +32,7 @@ from services.qa_memory_service import InterviewMemoryService
 from services.question_engine import QuestionEngine
 from services.settings_service import AppSettings
 from services.simulation_service import SimulationService
+from services.update_service import UpdateService
 from transcription.transcription_service import TranscriptionService
 
 if TYPE_CHECKING:
@@ -67,6 +68,7 @@ class ServiceContainer:
         self.simulation_repo = SimulationRepository(self.db)
 
         self.runner = AsyncRunner()
+        self.updates = UpdateService(transport=transport)
         self.grok = GrokClient(
             base_url_provider=lambda: self.app_settings.base_url,
             api_key_provider=lambda: self.app_settings.api_key,

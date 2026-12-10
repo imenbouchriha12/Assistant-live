@@ -11,7 +11,7 @@ L'application fonctionne avec **xAI Grok**, **Groq (offre gratuite)**, un modèl
 local **Ollama**, les modèles gratuits **OpenRouter** ou tout endpoint
 compatible OpenAI.
 
-[![Version](https://img.shields.io/badge/version-1.0.0-6C5CE7)](https://github.com/imenbouchriha12/Assistant-live/releases)
+[![Version](https://img.shields.io/badge/version-1.1.0-6C5CE7)](https://github.com/imenbouchriha12/Assistant-live/releases)
 [![Plateforme](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)](#prérequis)
 [![Python](https://img.shields.io/badge/Python-3.11-3776AB)](https://www.python.org/downloads/release/python-3119/)
 
@@ -21,15 +21,19 @@ compatible OpenAI.
 
 **Lien de setup Windows (recommandé) :**
 
-> **[⬇ Télécharger InterviewCopilot-Setup-1.0.0.exe](https://github.com/imenbouchriha12/Assistant-live/releases/latest/download/InterviewCopilot-Setup-1.0.0.exe)**
+> **[⬇ Télécharger InterviewCopilot-Setup.exe](https://github.com/imenbouchriha12/Assistant-live/releases/latest/download/InterviewCopilot-Setup.exe)**
 
 Toutes les versions : [page des Releases](https://github.com/imenbouchriha12/Assistant-live/releases).
 
-1. Téléchargez `InterviewCopilot-Setup-1.0.0.exe`.
+1. Téléchargez `InterviewCopilot-Setup.exe`.
 2. Lancez l'installateur : installation **par utilisateur**, sans droits
    administrateur, avec raccourci dans le menu Démarrer (raccourci bureau en option).
 3. Ouvrez **Interview Copilot** et configurez un fournisseur IA (voir
    [Configuration](#configuration-des-fournisseurs-ia)).
+
+Ensuite, les mises à jour se font **depuis l'application** : Paramètres →
+Mises à jour → Rechercher des mises à jour. La nouvelle version se télécharge et
+s'installe silencieusement, puis l'application redémarre. Aucune désinstallation.
 
 > Windows SmartScreen peut afficher un avertissement car l'installeur n'est pas
 > signé. Cliquez sur **Informations complémentaires → Exécuter quand même**.
@@ -83,6 +87,10 @@ Toutes les versions : [page des Releases](https://github.com/imenbouchriha12/Ass
 - **Tableau de bord, historique et paramètres** — statistiques d'usage,
   historique des sessions, choix des périphériques et modèles, interface FR / EN
   / AR (RTL) et stockage chiffré des clés API.
+- **Mises à jour intégrées** — depuis Paramètres → Mises à jour, l'application
+  vérifie la dernière Release GitHub, télécharge le nouvel installeur et
+  l'exécute silencieusement. Elle se ferme, se met à jour et redémarre sans
+  désinstallation ; vos données sont conservées.
 - **Indépendant de Google Meet** — toute source audio capturée par un périphérique
   peut être utilisée (réunion, vidéo, micro), avec le consentement des
   participants.
@@ -242,9 +250,10 @@ Pour générer l'installeur Windows avec [Inno Setup 6](https://jrsoftware.org/i
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" InterviewCopilot.iss
 ```
 
-Sortie : `dist\InterviewCopilot-Setup-1.0.0.exe`. L'installeur ne demande pas de
+Sortie : `dist\InterviewCopilot-Setup.exe`. L'installeur ne demande pas de
 droits administrateur et conserve vos données dans `%APPDATA%\InterviewCopilot`
-après désinstallation.
+après désinstallation. Le nom du fichier reste stable entre les versions, ce qui
+permet à l'application de le retrouver automatiquement dans chaque Release.
 
 ## Confidentialité et sécurité
 

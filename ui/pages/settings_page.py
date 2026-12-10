@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QUrl, Qt, Signal
+from PySide6.QtCore import QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -31,7 +33,7 @@ from config.constants import (
 from services.container import ServiceContainer
 from transcription.audio_recorder import AudioRecorder
 from ui import icons
-from ui.base import BasePage, PageHeader, icon_button, primary_button
+from ui.base import BasePage, PageHeader, icon_button, primary_button, secondary_button
 from ui.dialogs.confirm import ConfirmDialog
 from ui.theme import COLORS
 from ui.widgets.controls import ToggleSwitch
@@ -51,6 +53,11 @@ class SettingsPage(BasePage):
         self._test_state = "idle"
         self._test_detail = ""
         self._test_task = None
+        self._update_state = "idle"
+        self._update_detail = ""
+        self._update_info = None
+        self._update_task = None
+        self._update_started = False
 
         self._build_ui()
         self.refresh_from_settings()
@@ -86,6 +93,7 @@ class SettingsPage(BasePage):
         column.addWidget(self._build_kb_card())
         column.addWidget(self._build_privacy_card())
         column.addWidget(self._build_data_card())
+        column.addWidget(self._build_updates_card())
         column.addWidget(self._build_about_card())
         column.addStretch(1)
         outer.addWidget(self._column, 9)
@@ -423,6 +431,31 @@ class SettingsPage(BasePage):
         box.addLayout(row)
         return card
 
+    def _build_updates_card(self) -> QFrame:
+        card, box = self._card("settings.updates_title")
+        self._intro(box, "settings.updates_hint")
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.check_updates_button = secondary_button("", "refresh")
+        self.check_updates_button.clicked.connect(self._check_updates)
+        row.addWidget(self.check_updates_button)
+        self.install_update_button = primary_button("", "download")
+        self.install_update_button.clicked.connect(self._install_update)
+        self.install_update_button.setVisible(False)
+        row.addWidget(self.install_update_button)
+        row.addStretch(1)
+        box.addLayout(row)
+        self.update_status = QLabel()
+        self.update_status.setObjectName("Hint")
+        self.update_status.setWordWrap(True)
+        box.addWidget(self.update_status)
+        self.update_progress = QProgressBar()
+        self.update_progress.setRange(0, 0)
+        self.update_progress.setTextVisible(False)
+        self.update_progress.setVisible(False)
+        box.addWidget(self.update_progress)
+        return card
+
     def _build_about_card(self) -> QFrame:
         card, box = self._card("settings.about_title")
         self.about_body = QLabel()
@@ -705,6 +738,119 @@ class SettingsPage(BasePage):
     def _open_data_folder(self) -> None:
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(paths.data_dir())))
 
+    # -- updates -----------------------------------------------------------
+    def _check_updates(self) -> None:
+        if self._update_task is not None:
+            return
+        self.check_updates_button.setEnabled(False)
+        self._set_update_state("checking")
+        handle = self.services.runner.submit(self.services.updates.check)
+        self._update_task = handle
+        handle.succeeded.connect(self._on_update_checked)
+        handle.failed.connect(self._on_update_failed)
+        handle.finished.connect(self._on_update_check_finished)
+
+    def _on_update_checked(self, info) -> None:
+        if self.sender() is not self._update_task:
+            return
+        self._update_info = info
+        if info is None:
+            self._set_update_state("uptodate")
+        elif paths.is_frozen():
+            self._set_update_state("available")
+        else:
+            self._set_update_state("dev")
+
+    def _on_update_failed(self, message: str) -> None:
+        if self.sender() is not self._update_task:
+            return
+        self._set_update_state("error", str(message))
+
+    def _on_update_check_finished(self) -> None:
+        if self.sender() is not self._update_task:
+            return
+        self._update_task = None
+        self.check_updates_button.setEnabled(True)
+
+    def _install_update(self) -> None:
+        info = self._update_info
+        if info is None or not paths.is_frozen():
+            return
+        if not ConfirmDialog.ask(
+            self.window(),
+            self._tr.tr("settings.updates_confirm_title"),
+            self._tr.tr("settings.updates_confirm_body", version=info.version),
+            self._tr.tr("settings.updates_install"),
+            self._tr.tr("dialog.cancel"),
+        ):
+            return
+        self.check_updates_button.setEnabled(False)
+        self._set_update_state("downloading")
+        handle = self.services.runner.submit(
+            lambda info=info: self.services.updates.download(info)
+        )
+        self._update_task = handle
+        handle.succeeded.connect(self._on_update_downloaded)
+        handle.failed.connect(self._on_update_failed)
+        handle.finished.connect(self._on_update_finished)
+
+    def _on_update_downloaded(self, installer) -> None:
+        if self.sender() is not self._update_task:
+            return
+        self._set_update_state("installing")
+        try:
+            self.services.updates.install(installer)
+        except Exception as exc:  # noqa: BLE001 - surface the failure in the UI
+            self._set_update_state("error", str(exc))
+            return
+        self._update_started = True
+        QTimer.singleShot(400, QApplication.quit)
+
+    def _on_update_finished(self) -> None:
+        if self.sender() is not self._update_task:
+            return
+        self._update_task = None
+        if self._update_started:
+            return
+        self.check_updates_button.setEnabled(True)
+        self._render_update_state()
+
+    def _set_update_state(self, state: str, detail: str = "") -> None:
+        self._update_state = state
+        self._update_detail = detail
+        self.update_progress.setVisible(state == "downloading")
+        self._render_update_state()
+
+    def _render_update_state(self) -> None:
+        state = self._update_state
+        info = self._update_info
+        version = info.version if info is not None else APP_VERSION
+        color = ""
+        if state == "checking":
+            text, color = self._tr.tr("settings.updates_checking"), COLORS["MUTED"]
+        elif state == "uptodate":
+            text = self._tr.tr("settings.updates_up_to_date", version=APP_VERSION)
+            color = COLORS["SUCCESS"]
+        elif state == "available":
+            text = self._tr.tr("settings.updates_available", version=version)
+            color = COLORS["SUCCESS"]
+        elif state == "dev":
+            text = self._tr.tr("settings.updates_dev", version=version)
+            color = COLORS["WARNING"]
+        elif state == "downloading":
+            text, color = self._tr.tr("settings.updates_downloading"), COLORS["MUTED"]
+        elif state == "installing":
+            text, color = self._tr.tr("settings.updates_installing"), COLORS["SUCCESS"]
+        elif state == "error":
+            text = self._tr.tr("settings.updates_failed", message=self._update_detail)
+            color = COLORS["DANGER"]
+        else:
+            text = ""
+        self.update_status.setText(text)
+        self.update_status.setStyleSheet(f"color: {color};" if color else "")
+        self.install_update_button.setVisible(state == "available")
+        self.install_update_button.setEnabled(state == "available")
+
     def save_current(self) -> None:
         self._save(show_toast=True)
 
@@ -731,6 +877,9 @@ class SettingsPage(BasePage):
         self.get_key_button.setText(self._tr.tr("settings.get_key"))
         self.clear_key_button.setText(self._tr.tr("settings.clear_key"))
         self.open_data_button.setText(self._tr.tr("settings.open_data"))
+        self.check_updates_button.setText(self._tr.tr("settings.updates_check"))
+        self.install_update_button.setText(self._tr.tr("settings.updates_install"))
+        self._render_update_state()
         self.clear_transcripts_button.setText(
             self._tr.tr("settings.clear_transcripts")
         )
