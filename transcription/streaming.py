@@ -490,14 +490,15 @@ _FOREIGN_SCRIPTS = (
 _WORD_RE = re.compile(r"\s+")
 
 
-def is_plausible_transcript(text: str, language: str, expected: str = "") -> bool:
+def is_plausible_transcript(text: str, language: str) -> bool:
     """Reject hallucinated noise picked up by batch speech-to-text.
 
-    Whisper invents short phrases (often Cyrillic or another language) when a
-    chunk contains only noise or a distant speaker. The app interviews in
-    French, English or Arabic, so a result in an unsupported language, in a
-    foreign script, or a lone meaningless word is discarded instead of being
-    shown as a question.
+    Whisper invents short phrases (often in a foreign language or script) when
+    a chunk contains only noise or a distant speaker. The app interviews in
+    French, English or Arabic, so a result in another language, in a foreign
+    script, or a lone meaningless word is discarded instead of being shown as
+    a question. A supported language different from the configured one is kept
+    so bilingual interviews work.
     """
     cleaned = " ".join((text or "").split()).strip()
     if not cleaned:
@@ -517,15 +518,12 @@ def is_plausible_transcript(text: str, language: str, expected: str = "") -> boo
         return False
 
     detected = (language or "").strip().lower()
-    wanted = (expected or "").strip().lower()
-    if wanted == "auto":
-        wanted = ""
-    if detected:
-        if wanted:
-            if detected != wanted:
-                return False
-        elif detected not in _ALLOWED_STT_LANGUAGES:
-            return False
+    if detected and detected not in _ALLOWED_STT_LANGUAGES:
+        # Interviews happen in French, English or Arabic; anything else on a
+        # noise chunk is a Whisper invention. A language different from the
+        # configured one is still kept: bilingual interviews switch languages
+        # mid-sentence and must not be discarded.
+        return False
 
     letters = [char for char in cleaned if char.isalpha()]
     if letters:
@@ -761,6 +759,13 @@ class BatchLiveSession:
             return
         self._chunks += 1
         wav = self._wav_bytes(data)
+        fixed_language = (self.config.language or "").strip().lower()
+        prompt = self._last_transcript[-400:] or None
+        if not fixed_language or fixed_language == "auto":
+            # In automatic mode a previous chunk in another language biases
+            # Whisper toward that language and makes bilingual interviews come
+            # out translated. Let it detect each chunk on its own.
+            prompt = None
         self._inflight = True
         try:
             result = await self._client.stt_bytes(
@@ -768,7 +773,7 @@ class BatchLiveSession:
                 filename=f"live-{self._chunks:04d}.wav",
                 model=self.config.model,
                 language=self.config.language,
-                prompt=self._last_transcript[-400:] or None,
+                prompt=prompt,
                 timeout=90.0,
             )
         except AIError as exc:
@@ -780,7 +785,7 @@ class BatchLiveSession:
         text = (result.text or "").strip()
         if not text:
             return
-        if not is_plausible_transcript(text, result.language, self.config.language):
+        if not is_plausible_transcript(text, result.language):
             logger.debug("Discarded implausible live transcript: %r", text)
             return
         self._last_transcript = text

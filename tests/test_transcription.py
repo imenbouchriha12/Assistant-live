@@ -534,10 +534,12 @@ def test_keeps_real_interview_questions_and_answers():
     assert is_plausible_transcript("Yes.", "en")
     assert is_plausible_transcript("Comment ?", "fr")
     # Fixed language settings reject a result in another language.
-    assert not is_plausible_transcript("Продолжение следует", "ru", "fr")
-    assert not is_plausible_transcript("Hello there, how are you?", "en", "fr")
-    # Automatic detection accepts the three interview languages.
-    assert is_plausible_transcript("Tell me about your project.", "en", "auto")
+    assert not is_plausible_transcript("Продолжение следует", "ru")
+    # Bilingual interviews switch languages: a supported language that differs
+    # from the configured one must still be kept.
+    assert is_plausible_transcript("Hello there, how are you?", "en")
+    assert is_plausible_transcript("Tell me about your project.", "en")
+    assert is_plausible_transcript("ما هي نقاط قوتك؟", "ar")
 
 
 def test_mixing_real_text_with_cyrillic_noise_is_rejected():
@@ -710,7 +712,7 @@ def test_batch_live_session_transcribes_buffered_audio():
     assert updates[0].segments[0].text == "Hello world."
 
 
-def test_batch_session_forwards_previous_text_as_prompt():
+def test_batch_session_forwards_previous_text_as_prompt_for_a_fixed_language():
     loop = asyncio.new_event_loop()
     loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
     loop_thread.start()
@@ -719,7 +721,9 @@ def test_batch_session_forwards_previous_text_as_prompt():
 
     session = BatchLiveSession(
         client=client,
-        config=StreamingConfig(model="whisper-large-v3-turbo", sample_rate=16000),
+        config=StreamingConfig(
+            model="whisper-large-v3-turbo", sample_rate=16000, language="fr"
+        ),
         loop=loop,
         on_update=updates.append,
         chunk_seconds=1.0,
@@ -752,3 +756,42 @@ def test_batch_session_forwards_previous_text_as_prompt():
 
     assert len(client.calls) >= 2
     assert "Hello world." in (client.calls[1]["prompt"] or "")
+
+
+def test_batch_session_omits_prompt_when_language_is_automatic():
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    client = FakeBatchSttClient()
+    updates = []
+
+    session = BatchLiveSession(
+        client=client,
+        config=StreamingConfig(model="whisper-large-v3-turbo", sample_rate=16000),
+        loop=loop,
+        on_update=updates.append,
+        chunk_seconds=1.0,
+    )
+    speech = (np.sin(np.linspace(0, 40, 19200)) * 8000).astype("<i2")
+    pause = np.zeros(14400, dtype="<i2")
+    try:
+        session.start()
+        for _ in range(2):
+            session.push_audio(
+                np.concatenate([speech, pause]).tobytes(),
+                sample_rate=16000,
+                channels=1,
+            )
+            deadline = time.monotonic() + 5.0
+            expected = len(updates) + 1
+            while len(updates) < expected and time.monotonic() < deadline:
+                time.sleep(0.05)
+        session.stop()
+    finally:
+        session.cancel()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(timeout=5.0)
+        loop.close()
+
+    assert len(client.calls) >= 2
+    assert client.calls[1]["prompt"] is None
